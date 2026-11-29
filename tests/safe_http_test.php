@@ -56,6 +56,16 @@ $blocked = [
   '2001:0:4136:e378::1',
   'not-an-ip',
   '',
+  "8.8.8.8\0",
+  '0:25::1',
+  'db:5432::1',
+  '::ffff:0:7f00:1',
+  '64:ff9b:1::7f00:1',
+  '3fff::1',
+  '5f00::1',
+  '2001:10::1',
+  '4000::1',
+  '168.63.129.16',
 ];
 foreach ($blocked as $ip) {
   $assert(SafeHttp::isBlockedIp($ip), "blocked: {$ip}");
@@ -96,9 +106,45 @@ $assert(is_string($client->check('https://user:pw@public.test/')), 'userinfo is 
 $assert(is_string($client->check('https://unknown.test/')), 'unresolvable host is rejected');
 $assert($client->get('http://127.0.0.1/') === false, 'GET to loopback returns false');
 
+// --- host spellings that curl and parse_url() read differently ---------------
+$any = new SafeHttp(['resolver' => static fn(string $_host): array => ['93.184.216.34']]);
+$odd_hosts = [
+  'percent-encoded host' => 'http://%61.public.test/',
+  'percent-encoded dot' => 'http://127%2e0%2e0%2e1/',
+  'fullwidth letter (IDN mapping)' => "http://\u{FF41}.public.test/",
+  'ideographic full stop' => "http://127\u{3002}0\u{3002}0\u{3002}1/",
+  'soft hyphen' => "http://a\u{00AD}.public.test/",
+  'decimal IPv4' => 'http://2130706433/',
+  'hex IPv4' => 'http://0x7f.1/',
+  'short IPv4' => 'http://127.1/',
+  'IPv4 with trailing dot' => 'http://1.1.1.1./',
+  'IPv6 zone id' => 'http://[::1%25lo]/',
+  'unbalanced bracket' => 'http://1.1.1.1]/',
+  'two trailing dots' => 'http://public.test../',
+  'backslash' => 'http://public.test\\@127.0.0.1/',
+  'tab in host' => "http://public\t.test/",
+  'NUL byte' => "http://a\0b.public.test/",
+  'NUL byte in path' => "http://public.test/a\0b",
+  'space in path' => 'http://public.test/a b',
+];
+foreach ($odd_hosts as $label => $url) {
+  $assert(is_string($any->check($url)), "rejected: {$label}");
+  $assert($any->get($url) === false, "GET returns false: {$label}");
+}
+$checked = $client->check('HTTPS://Public.Test./a/b?x=%61#frag');
+$assert(
+  is_array($checked) && $checked['url'] === 'https://public.test:443/a/b?x=%61',
+  'URL is rebuilt from the checked parts (lower case, no trailing dot, no fragment)',
+);
+$assert(SafeHttp::ipInList('0:0:0:0:0:0:0:1', ['::1']), 'ipInList compares the binary form');
+$assert(!SafeHttp::ipInList('::2', ['::1', 'junk']), 'ipInList: no match');
+$expired = new SafeHttp(['resolver' => static fn(string $_host): array => ['93.184.216.34']]);
+$expired->setDeadline(microtime(true) - 1.0);
+$assert($expired->get('https://public.test/') === false, 'no request after the deadline');
+
 // --- live checks against a local server -------------------------------------
 $port = 18_000 + random_int(0, 999);
-$router = sys_get_temp_dir() . '/safe_http_router_' . (string) getmypid() . '.php';
+$router = (string) tempnam(sys_get_temp_dir(), 'safe_http_router_');
 file_put_contents($router, <<<'PHP'
   <?php
   $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
@@ -106,6 +152,9 @@ file_put_contents($router, <<<'PHP'
   if ($path === '/to-meta') { header('Location: http://169.254.169.254/latest/meta-data/', true, 302); return; }
   if ($path === '/to-ok') { header('Location: /ok', true, 302); return; }
   if ($path === '/to-ok-307') { header('Location: /ok', true, 307); return; }
+  if ($path === '/to-other-307') { header('Location: http://127.0.0.1:' . $_SERVER['SERVER_PORT'] . '/ok', true, 307); return; }
+  if ($path === '/to-dot') { header('Location: http://localhost.:' . $_SERVER['SERVER_PORT'] . '/ok', true, 302); return; }
+  if ($path === '/multiple-choices') { http_response_code(300); echo 'body'; return; }
   if ($path === '/loop') { header('Location: /loop', true, 302); return; }
   if ($path === '/to-port') { header('Location: http://127.0.0.1:5054/', true, 302); return; }
   if ($path === '/big') { echo str_repeat('x', 300_000); return; }
@@ -157,6 +206,33 @@ $assert($local->get("http://127.0.0.1:{$port}/to-meta") === false, 'redirect to 
 $assert($local->get("http://127.0.0.1:{$port}/to-port") === false, 'redirect to an internal service port is blocked');
 $assert($local->get("http://127.0.0.1:{$port}/loop") === false, 'redirect loop stops');
 $assert($local->get("http://127.0.0.1:{$port}/big") === false, 'oversized body is rejected');
+
+$assert($local->get("http://127.0.0.1:{$port}/multiple-choices") === false, '3xx without redirect target is an error');
+
+// The name resolves to 127.0.0.2 for the guard (nothing listens there). If
+// curl looked the name up itself it would reach the test server on 127.0.0.1.
+$pinned = new SafeHttp([
+  'trusted_ips' => ['127.0.0.1', '127.0.0.2'],
+  'allowed_ports' => [80, 443, $port],
+  'resolver' => static fn(string $_host): array => ['127.0.0.2'],
+  'timeout' => 3,
+]);
+$assert($pinned->get("http://localhost.:{$port}/ok") === false, 'trailing dot does not bypass the pin');
+$assert($pinned->get("http://LOCALHOST:{$port}/ok") === false, 'upper case does not bypass the pin');
+$assert($pinned->get("http://127.0.0.1:{$port}/to-dot") === false, 'redirect to a name with trailing dot stays pinned');
+
+// A request body must not travel to another origin
+$named = new SafeHttp([
+  'trusted_ips' => ['127.0.0.1'],
+  'allowed_ports' => [80, 443, $port],
+  'resolver' => static fn(string $_host): array => ['127.0.0.1'],
+]);
+$assert($named->get("http://a.test:{$port}/to-other-307") === 'ok:GET', '307 to another origin is followed for GET');
+$assert(
+  $named->post("http://a.test:{$port}/to-other-307", 'a=1') === false,
+  '307 to another origin is blocked for POST',
+);
+$assert($named->post("http://a.test:{$port}/to-ok-307", 'a=1') === 'ok:POST', '307 to the same origin keeps POST');
 
 $strict = new SafeHttp(['allowed_ports' => [80, 443, $port]]);
 $assert($strict->get("http://127.0.0.1:{$port}/ok") === false, 'local server is blocked without trusted_ips');

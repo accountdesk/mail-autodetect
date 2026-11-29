@@ -32,6 +32,15 @@ mago lint
 mago analyze
 ```
 
+Run the checks (no network needed):
+
+```bash
+php tests/safe_http_test.php
+php tests/auto_detector_test.php
+```
+
+Security issues: please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
 ## Adding Detection Strategies
 
 When adding new mail server detection strategies:
