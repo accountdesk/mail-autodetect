@@ -14,8 +14,23 @@ namespace MailAutodetect;
 
 class AutoDetector
 {
+  /** Upper bounds for work that is driven by DNS/XML content of the looked-up domain */
+  private const MAX_MX_HOSTS = 3;
+  private const MAX_SPF_HOSTS = 5;
+  private const MAX_SPF_LOOKUPS = 10;
+  private const MAX_TCP_CHECKS = 32;
+  private const MAX_XML_SERVERS = 20;
+  private const MAX_HTTP_BYTES = 262_144;
+
+  /** Score cap for candidates without transport encryption / from plain http */
+  private const SCORE_PLAIN = 30;
+  private const SCORE_INSECURE_HTTP = 60;
+
   private int $timeout_http = 10;
   private int $timeout_tcp = 3;
+
+  /** @var int Time budget for one autoDetect() call in seconds */
+  private int $timeout_total = 30;
 
   /** @var bool Verify SSL certificates (disable only for testing!) */
   private bool $verify_ssl = true;
@@ -23,31 +38,64 @@ class AutoDetector
   /** @var bool Allow connections to private/internal IP ranges */
   private bool $allow_private_ips = false;
 
+  /** @var bool Return candidates without transport encryption (score capped) */
+  private bool $allow_plain = false;
+
+  /** @var bool Also try autoconfig over plain http (score capped) */
+  private bool $allow_insecure_http = false;
+
   /** @var list<string> Non-public addresses that are allowed anyway (tests only) */
   private array $trusted_ips = [];
 
   /** @var object|null PSR-3 Logger */
   private ?object $logger = null;
 
-  /** @var array<string, mixed> In-memory cache */
+  /** @var array<string, mixed> In-memory cache, reset at the start of every autoDetect() call */
   private array $cache = [];
+
+  /** End of the time budget of the running autoDetect() call (microtime) */
+  private float $deadline = PHP_FLOAT_MAX;
+
+  /** DNS lookups spent on SPF records in the running call */
+  private int $spf_lookups = 0;
 
   /** HTTP client with SSRF guard (public addresses only, pinned, max 3 redirects) */
   private SafeHttp $http;
 
+  /**
+   * Options:
+   * - timeout_http (int, seconds per HTTP request), timeout_tcp (int, seconds per TCP probe batch)
+   * - timeout_total (int, seconds, budget for one autoDetect() call, default 30)
+   * - allow_plain (bool) — also return candidates without TLS (score capped at 30)
+   * - allow_insecure_http (bool) — also try autoconfig over plain http (score capped at 60)
+   * - logger (PSR-3 object)
+   * - verify_ssl (bool), allow_private_ips (bool), trusted_ips (list<string>),
+   *   resolver (callable) — weaken the checks, tests/intranet only
+   *
+   * @param array<string, mixed> $options
+   */
   public function __construct(array $options = [])
   {
     if (isset($options['timeout_http'])) {
-      $this->timeout_http = (int) $options['timeout_http'];
+      $this->timeout_http = max(1, (int) $options['timeout_http']);
     }
     if (isset($options['timeout_tcp'])) {
-      $this->timeout_tcp = (int) $options['timeout_tcp'];
+      $this->timeout_tcp = max(1, (int) $options['timeout_tcp']);
+    }
+    if (isset($options['timeout_total'])) {
+      $this->timeout_total = max(1, (int) $options['timeout_total']);
     }
     if (isset($options['verify_ssl'])) {
       $this->verify_ssl = (bool) $options['verify_ssl'];
     }
     if (isset($options['allow_private_ips'])) {
       $this->allow_private_ips = (bool) $options['allow_private_ips'];
+    }
+    if (isset($options['allow_plain'])) {
+      $this->allow_plain = (bool) $options['allow_plain'];
+    }
+    if (isset($options['allow_insecure_http'])) {
+      $this->allow_insecure_http = (bool) $options['allow_insecure_http'];
     }
     if (isset($options['logger']) && is_object($options['logger'])) {
       $this->logger = $options['logger'];
@@ -62,6 +110,7 @@ class AutoDetector
       'verify_ssl' => $this->verify_ssl,
       'allow_private_ips' => $this->allow_private_ips,
       'max_redirects' => 3,
+      'max_bytes' => self::MAX_HTTP_BYTES,
       'trusted_ips' => $this->trusted_ips,
       'resolver' => $options['resolver'] ?? null,
       'user_agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
@@ -70,36 +119,51 @@ class AutoDetector
   }
 
   /**
-   * PSR-3 compatible logging
+   * PSR-3 compatible logging. Control characters are removed from string
+   * values: most of them come from DNS, XML or the caller's user.
    */
   private function log(string $level, string $message, array $context = []): void
   {
     if ($this->logger === null) {
       return;
     }
+    foreach ($context as $key => $value) {
+      if (is_string($value)) {
+        $context[$key] = (string) preg_replace('/[\x00-\x1f\x7f]/', '?', $value);
+      }
+    }
     $this->logger->$level($message, $context);
   }
 
   /**
    * Main function: collects candidates from all sources
-   * @param string $email_or_domain Email address or domain
-   * @param int $threshold Score threshold - stop early when IMAP+SMTP with score > threshold found
-   * @return array ['imap' => [[...], [...]], 'smtp' => [[...], [...]]]
+   *
+   * Input that is not an email address or a host name with at least one dot
+   * (IP addresses, single labels, special characters) yields an empty result.
+   *
+   * @param mixed $email_or_domain Email address or domain (string)
+   * @param int $threshold Score threshold - stop early when IMAP+SMTP with score >= threshold found
+   * @return array{imap: list<array<array-key, mixed>>, smtp: list<array<array-key, mixed>>}
    */
-  public function autoDetect($email_or_domain, $threshold = 90)
+  public function autoDetect(mixed $email_or_domain, int $threshold = 90): array
   {
-    // Email or domain?
-    if (str_contains($email_or_domain, '@')) {
-      $email = $email_or_domain;
-      $domain = explode('@', $email, 2)[1];
-    } else {
-      $email = null;
-      $domain = $email_or_domain;
+    $input = $this->parse_input($email_or_domain);
+    if ($input === null) {
+      $this->log('warning', 'AutoDetect rejected the input (not an email address or domain)');
+      return ['imap' => [], 'smtp' => []];
     }
+    [$email, $domain] = $input;
+
+    // Fresh state per run: the cache only avoids duplicate lookups within one
+    // call, and all work has to fit into the time budget.
+    $this->cache = [];
+    $this->spf_lookups = 0;
+    $this->deadline = microtime(true) + $this->timeout_total;
+    $this->http->setDeadline($this->deadline);
 
     $this->log('info', 'AutoDetect started', [
       'domain' => $domain,
-      'email' => $email,
+      'with_email' => $email !== null,
       'threshold' => $threshold,
     ]);
 
@@ -117,6 +181,10 @@ class AutoDetector
     ];
 
     foreach ($getters as $getter) {
+      if (microtime(true) >= $this->deadline) {
+        $this->log('warning', 'Time budget used up, skipping remaining strategies', ['next' => $getter]);
+        break;
+      }
       $this->log('debug', "Strategy: {$getter}", ['domain' => $domain]);
 
       if ($getter === 'get_from_microsoft_autodiscover') {
@@ -127,6 +195,10 @@ class AutoDetector
       } else {
         $result = $this->$getter($domain);
       }
+      $result = [
+        'imap' => $this->filter_candidates($result['imap']),
+        'smtp' => $this->filter_candidates($result['smtp']),
+      ];
 
       $imap_count = count($result['imap']);
       $smtp_count = count($result['smtp']);
@@ -163,6 +235,9 @@ class AutoDetector
     usort($imap, static fn($a, $b) => $b['score'] <=> $a['score']);
     usort($smtp, static fn($a, $b) => $b['score'] <=> $a['score']);
 
+    $this->deadline = PHP_FLOAT_MAX;
+    $this->http->setDeadline(null);
+
     $this->log('info', 'AutoDetect completed', [
       'domain' => $domain,
       'imap_count' => count($imap),
@@ -190,53 +265,19 @@ class AutoDetector
     $source = 'mozilla_ispdb';
     $score = 95;
 
-    $url = "https://autoconfig.thunderbird.net/v1.1/{$domain}";
+    $url = 'https://autoconfig.thunderbird.net/v1.1/' . rawurlencode((string) $domain);
     $xml = $this->http_get($url);
 
     if (!$xml) {
       return $result;
     }
 
-    $config = @simplexml_load_string($xml);
-    if (!$config) {
+    $config = $this->parse_xml($xml);
+    if ($config === null) {
       return $result;
     }
 
-    // Parse IMAP servers
-    if (isset($config->emailProvider->incomingServer)) {
-      foreach ($config->emailProvider->incomingServer as $server) {
-        if ((string) $server['type'] !== 'imap') {
-          continue;
-        }
-        $result['imap'][] = [
-          'host' => (string) $server->hostname,
-          'port' => (int) $server->port,
-          'ssl' => $this->parse_socket_type((string) $server->socketType),
-          'auth' => (string) $server->authentication,
-          'source' => $source,
-          'score' => $score,
-        ];
-      }
-    }
-
-    // Parse SMTP servers
-    if (isset($config->emailProvider->outgoingServer)) {
-      foreach ($config->emailProvider->outgoingServer as $server) {
-        if ((string) $server['type'] !== 'smtp') {
-          continue;
-        }
-        $result['smtp'][] = [
-          'host' => (string) $server->hostname,
-          'port' => (int) $server->port,
-          'ssl' => $this->parse_socket_type((string) $server->socketType),
-          'auth' => (string) $server->authentication,
-          'source' => $source,
-          'score' => $score,
-        ];
-      }
-    }
-
-    return $result;
+    return $this->parse_autoconfig($config, (string) $domain, $source, $score);
   }
 
   /**
@@ -327,11 +368,6 @@ class AutoDetector
         'imap' => ['host' => 'imap.zoho.com', 'port' => 993, 'ssl' => 'ssl', 'auth' => 'password-cleartext'],
         'smtp' => ['host' => 'smtp.zoho.com', 'port' => 465, 'ssl' => 'ssl', 'auth' => 'password-cleartext'],
       ],
-      // ProtonMail (requires Bridge)
-      'protonmail.ch' => [
-        'imap' => ['host' => '127.0.0.1', 'port' => 1143, 'ssl' => 'starttls', 'auth' => 'password-cleartext'],
-        'smtp' => ['host' => '127.0.0.1', 'port' => 1025, 'ssl' => 'starttls', 'auth' => 'password-cleartext'],
-      ],
       // Fastmail
       'fastmail.com' => [
         'imap' => ['host' => 'imap.fastmail.com', 'port' => 993, 'ssl' => 'ssl', 'auth' => 'password-cleartext'],
@@ -344,19 +380,11 @@ class AutoDetector
       ],
     ];
 
-    $mx_records = $this->get_dns($domain, 'MX');
-    if (!$mx_records) {
-      return ['imap' => [], 'smtp' => []];
-    }
-
-    // Get MX host (lowest priority)
-    usort($mx_records, static fn($a, $b) => $a['pri'] <=> $b['pri']);
-    foreach ($mx_records as $mx) {
-      $mx_host = strtolower(rtrim($mx['target'], '.'));
-
-      // Match known providers
+    // Only the preferred MX hosts count; the name has to be the provider's
+    // domain or a subdomain of it ("mx.cobweb.de" is not web.de).
+    foreach ($this->get_mx_hosts($domain) as $mx_host) {
       foreach ($known_providers as $pattern => $config) {
-        if (str_contains($mx_host, $pattern)) {
+        if ($mx_host === $pattern || str_ends_with($mx_host, '.' . $pattern)) {
           $this->log('debug', 'Known MX match', ['mx' => $mx_host, 'pattern' => $pattern]);
 
           return [
@@ -382,7 +410,7 @@ class AutoDetector
     $source = 'microsoft_autodiscover';
     $score = 92;
 
-    $domain = explode('@', $email, 2)[1];
+    $domain = substr($email, (int) strrpos($email, '@') + 1);
 
     // Try autodiscover URLs
     $urls = [
@@ -391,10 +419,9 @@ class AutoDetector
     ];
 
     // DNS SRV record as fallback
-    $srv = $this->get_dns("_autodiscover._tcp.{$domain}", 'SRV');
-    if ($srv) {
-      $autodiscover_host = rtrim($srv[0]['target'], '.');
-      $urls[] = "https://{$autodiscover_host}/autodiscover/autodiscover.xml";
+    $srv = $this->get_srv_target("_autodiscover._tcp.{$domain}");
+    if ($srv !== null) {
+      $urls[] = "https://{$srv['host']}/autodiscover/autodiscover.xml";
     }
 
     // Autodiscover request XML
@@ -413,8 +440,8 @@ class AutoDetector
         continue;
       }
 
-      $config = @simplexml_load_string($response);
-      if ($config === false) {
+      $config = $this->parse_xml($response);
+      if ($config === null) {
         continue;
       }
 
@@ -433,7 +460,7 @@ class AutoDetector
         continue;
       }
 
-      foreach ($protocols as $protocol) {
+      foreach (array_slice($protocols, 0, self::MAX_XML_SERVERS) as $protocol) {
         $type = strtoupper((string) ($protocol->Type ?? ''));
         $server = (string) ($protocol->Server ?? '');
         $port = (int) ($protocol->Port ?? 0);
@@ -484,55 +511,25 @@ class AutoDetector
     $source = 'dns_srv';
     $score = 90;
 
-    // IMAP SSL
-    $imap_srv = $this->get_dns("_imaps._tcp.{$domain}", 'SRV');
-    if ($imap_srv) {
-      $result['imap'][] = [
-        'host' => rtrim($imap_srv[0]['target'], '.'),
-        'port' => (int) $imap_srv[0]['port'],
-        'ssl' => 'ssl',
-        'auth' => null,
-        'source' => $source,
-        'score' => $score,
-      ];
-    }
+    $records = [
+      ['imap', "_imaps._tcp.{$domain}", 'ssl', $score],
+      ['imap', "_imap._tcp.{$domain}", 'starttls', $score - 5],
+      ['smtp', "_submissions._tcp.{$domain}", 'ssl', $score],
+      ['smtp', "_submission._tcp.{$domain}", 'starttls', $score - 5],
+    ];
 
-    // IMAP STARTTLS
-    $imap_srv = $this->get_dns("_imap._tcp.{$domain}", 'SRV');
-    if ($imap_srv) {
-      $result['imap'][] = [
-        'host' => rtrim($imap_srv[0]['target'], '.'),
-        'port' => (int) $imap_srv[0]['port'],
-        'ssl' => 'starttls',
+    foreach ($records as [$service, $name, $ssl, $record_score]) {
+      $srv = $this->get_srv_target($name);
+      if ($srv === null) {
+        continue;
+      }
+      $result[$service][] = [
+        'host' => $srv['host'],
+        'port' => $srv['port'],
+        'ssl' => $ssl,
         'auth' => null,
         'source' => $source,
-        'score' => $score - 5,
-      ];
-    }
-
-    // SMTP SSL
-    $smtp_srv = $this->get_dns("_submissions._tcp.{$domain}", 'SRV');
-    if ($smtp_srv) {
-      $result['smtp'][] = [
-        'host' => rtrim($smtp_srv[0]['target'], '.'),
-        'port' => (int) $smtp_srv[0]['port'],
-        'ssl' => 'ssl',
-        'auth' => null,
-        'source' => $source,
-        'score' => $score,
-      ];
-    }
-
-    // SMTP STARTTLS
-    $smtp_srv = $this->get_dns("_submission._tcp.{$domain}", 'SRV');
-    if ($smtp_srv) {
-      $result['smtp'][] = [
-        'host' => rtrim($smtp_srv[0]['target'], '.'),
-        'port' => (int) $smtp_srv[0]['port'],
-        'ssl' => 'starttls',
-        'auth' => null,
-        'source' => $source,
-        'score' => $score - 5,
+        'score' => $record_score,
       ];
     }
 
@@ -553,8 +550,11 @@ class AutoDetector
     $urls = [
       "https://autoconfig.{$domain}/mail/config-v1.1.xml",
       "https://{$domain}/.well-known/autoconfig/mail/config-v1.1.xml",
-      "http://autoconfig.{$domain}/mail/config-v1.1.xml",
     ];
+    if ($this->allow_insecure_http) {
+      // Anyone on the network path can answer this request.
+      $urls[] = "http://autoconfig.{$domain}/mail/config-v1.1.xml";
+    }
 
     foreach ($urls as $url) {
       $xml = $this->http_get($url);
@@ -563,44 +563,14 @@ class AutoDetector
         continue;
       }
 
-      $config = @simplexml_load_string($xml);
-      if ($config === false) {
+      $config = $this->parse_xml($xml);
+      if ($config === null) {
         continue;
       }
 
-      // Parse IMAP servers
-      if (isset($config->emailProvider->incomingServer)) {
-        foreach ($config->emailProvider->incomingServer as $server) {
-          if ((string) $server['type'] !== 'imap') {
-            continue;
-          }
-          $result['imap'][] = [
-            'host' => (string) $server->hostname,
-            'port' => (int) $server->port,
-            'ssl' => $this->parse_socket_type((string) $server->socketType),
-            'auth' => (string) $server->authentication,
-            'source' => $source,
-            'score' => $score,
-          ];
-        }
-      }
-
-      // Parse SMTP servers
-      if (isset($config->emailProvider->outgoingServer)) {
-        foreach ($config->emailProvider->outgoingServer as $server) {
-          if ((string) $server['type'] !== 'smtp') {
-            continue;
-          }
-          $result['smtp'][] = [
-            'host' => (string) $server->hostname,
-            'port' => (int) $server->port,
-            'ssl' => $this->parse_socket_type((string) $server->socketType),
-            'auth' => (string) $server->authentication,
-            'source' => $source,
-            'score' => $score,
-          ];
-        }
-      }
+      $result = str_starts_with($url, 'https://')
+        ? $this->parse_autoconfig($config, (string) $domain, $source, $score)
+        : $this->parse_autoconfig($config, (string) $domain, $source . '_http', self::SCORE_INSECURE_HTTP);
 
       // If found, don't try more URLs
       if ($result['imap'] !== [] || $result['smtp'] !== []) {
@@ -626,15 +596,11 @@ class AutoDetector
     /** @var array<string, array{type: string, ssl_type: string, source: string, score: int}> */
     $check_meta = [];
 
-    // Get MX record
-    $mx_records = $this->get_dns($domain, 'MX');
-    $mx_host = null;
+    // Preferred MX hosts
+    $mx_hosts = $this->get_mx_hosts($domain);
 
-    if ($mx_records) {
-      usort($mx_records, static fn($a, $b) => $a['pri'] <=> $b['pri']);
-      foreach ($mx_records as $mx) {
-        $mx_host = rtrim($mx['target'], '.');
-
+    if ($mx_hosts !== []) {
+      foreach ($mx_hosts as $mx_host) {
         // Add MX host checks for IMAP
         foreach ([
           [993, true,  'ssl'],
@@ -658,7 +624,7 @@ class AutoDetector
     }
 
     // Add SPF hosts checks for SMTP
-    $spf_hosts = $this->extract_spf_hosts($domain);
+    $spf_hosts = array_slice($this->extract_spf_hosts($domain), 0, self::MAX_SPF_HOSTS);
     foreach ($spf_hosts as $spf_host) {
       foreach ([
         [465, true,  'ssl'],
@@ -705,69 +671,135 @@ class AutoDetector
   }
 
   /**
-   * Extracts hostnames from SPF record (recursive)
+   * Extracts host names from the SPF record of a domain ("a", "mx" and
+   * "include" mechanisms). Bounded like RFC 7208 asks for: at most
+   * MAX_SPF_LOOKUPS DNS lookups per autoDetect() call, every domain is
+   * visited once, and only the first SPF record of a domain counts.
+   *
+   * @param array<string, true> $visited
+   * @return list<string>
    */
-  private function extract_spf_hosts($domain, $depth = 0)
+  private function extract_spf_hosts($domain, int $depth = 0, array &$visited = []): array
   {
-    if ($depth > 3) {
+    $domain = strtolower((string) $domain);
+    if ($depth > 3 || isset($visited[$domain]) || !$this->is_hostname($domain)) {
+      return [];
+    }
+    $visited[$domain] = true;
+
+    $txt_records = $this->spf_dns($domain, 'TXT');
+    if (!$txt_records) {
+      return [];
+    }
+
+    $terms = null;
+    foreach ($txt_records as $record) {
+      $txt = strtolower(trim((string) ($record['txt'] ?? '')));
+      if ($txt === 'v=spf1' || str_starts_with($txt, 'v=spf1 ')) {
+        $terms = preg_split('/ +/', $txt, -1, PREG_SPLIT_NO_EMPTY);
+        break;
+      }
+    }
+    if (!is_array($terms)) {
       return [];
     }
 
     $hosts = [];
-    $txt_records = $this->get_dns($domain, 'TXT');
-
-    if (!$txt_records) {
-      return $hosts;
-    }
-
-    foreach ($txt_records as $record) {
-      $txt = $record['txt'] ?? '';
-      if (!str_starts_with(strtolower($txt), 'v=spf1')) {
-        continue;
+    foreach (array_slice($terms, 1) as $term) {
+      // qualifier, mechanism name, optional ":domain", optional "/cidr"
+      $match = [];
+      if (preg_match('/^[+?~-]?(a|mx|include)(?::([^\/]+))?(?:\/[0-9\/]*)?$/D', $term, $match) !== 1) {
+        continue; // ip4, ip6, exists, ptr, all, modifiers, macros ...
+      }
+      $mechanism = $match[1];
+      $target = rtrim($match[2] ?? '', '.');
+      if ($target === '') {
+        $target = $domain;
+      }
+      if (!$this->is_hostname($target)) {
+        continue; // macros ("%{d}"), IP literals, anything that is not a host name
       }
 
-      // "a" mechanism -> domain itself
-      if (preg_match('/\ba\b/', $txt)) {
-        $hosts[] = $domain;
+      if ($mechanism === 'a') {
+        $hosts[] = $target;
+      } elseif ($mechanism === 'mx') {
+        $hosts = array_merge($hosts, $this->get_mx_hosts($target, true));
+      } elseif ($target !== $domain) {
+        $hosts = array_merge($hosts, $this->extract_spf_hosts($target, $depth + 1, $visited));
       }
 
-      // "mx" mechanism -> MX hosts of the domain
-      if (preg_match('/\bmx\b/', $txt)) {
-        $mx_records = $this->get_dns($domain, 'MX');
-        if ($mx_records) {
-          foreach ($mx_records as $mx) {
-            $hosts[] = rtrim($mx['target'], '.');
-          }
-        }
-      }
-
-      // "a:hostname" mechanism
-      $matches = [];
-      if (preg_match_all('/a:([^\s]+)/', $txt, $matches)) {
-        $hosts = array_merge($hosts, $matches[1]);
-      }
-
-      // "mx:domain" mechanism
-      if (preg_match_all('/mx:([^\s]+)/', $txt, $matches)) {
-        foreach ($matches[1] as $mx_domain) {
-          $mx_records = $this->get_dns($mx_domain, 'MX');
-          if ($mx_records) {
-            foreach ($mx_records as $mx) {
-              $hosts[] = rtrim($mx['target'], '.');
-            }
-          }
-        }
-      }
-
-      // "include:domain" -> resolve recursively
-      if (preg_match_all('/include:([^\s]+)/', $txt, $matches)) {
-        foreach ($matches[1] as $inc_domain) {
-          $hosts = array_merge($hosts, $this->extract_spf_hosts($inc_domain, $depth + 1));
-        }
+      if (count($hosts) >= (self::MAX_SPF_HOSTS * 4)) {
+        break;
       }
     }
 
-    return array_unique($hosts);
+    return array_values(array_unique($hosts));
+  }
+
+  /**
+   * DNS lookup that counts against the SPF lookup budget.
+   * @return array|false
+   */
+  private function spf_dns(string $name, string $type)
+  {
+    if ($this->spf_lookups >= self::MAX_SPF_LOOKUPS) {
+      $this->log('debug', 'SPF lookup budget used up', ['domain' => $name]);
+      return false;
+    }
+    $this->spf_lookups++;
+
+    return $this->get_dns($name, $type);
+  }
+
+  /**
+   * The preferred MX hosts of a domain (lowest preference value first, at
+   * most MAX_MX_HOSTS), lower-cased and limited to valid host names.
+   *
+   * @return list<string>
+   */
+  private function get_mx_hosts($domain, bool $count_as_spf = false): array
+  {
+    $records = $count_as_spf ? $this->spf_dns((string) $domain, 'MX') : $this->get_dns($domain, 'MX');
+    if (!$records) {
+      return [];
+    }
+    usort($records, static fn($a, $b) => (int) ($a['pri'] ?? 0) <=> (int) ($b['pri'] ?? 0));
+
+    $hosts = [];
+    foreach ($records as $record) {
+      $host = strtolower(rtrim((string) ($record['target'] ?? ''), '.'));
+      if ($this->is_hostname($host) && !in_array($host, $hosts, true)) {
+        $hosts[] = $host;
+      }
+      if (count($hosts) >= self::MAX_MX_HOSTS) {
+        break;
+      }
+    }
+
+    return $hosts;
+  }
+
+  /**
+   * Preferred target of a SRV record (lowest priority value), null if there
+   * is none or the service is declared as not available (target ".").
+   *
+   * @return array{host: string, port: int}|null
+   */
+  private function get_srv_target(string $name): ?array
+  {
+    $records = $this->get_dns($name, 'SRV');
+    if (!$records) {
+      return null;
+    }
+    usort($records, static fn($a, $b) => (int) ($a['pri'] ?? 0) <=> (int) ($b['pri'] ?? 0));
+
+    $host = strtolower(rtrim((string) ($records[0]['target'] ?? ''), '.'));
+    $port = (int) ($records[0]['port'] ?? 0);
+    if (!$this->is_hostname($host) || $port < 1 || $port > 65_535) {
+      return null;
+    }
+
+    return ['host' => $host, 'port' => $port];
   }
 
   /**
@@ -800,8 +832,10 @@ class AutoDetector
     $smtp_ports = [
       ['port' => 465, 'ssl' => true, 'type' => 'ssl'],
       ['port' => 587, 'ssl' => false, 'type' => 'starttls'],
-      ['port' => 25, 'ssl' => false, 'type' => 'plain'],
     ];
+    if ($this->allow_plain) {
+      $smtp_ports[] = ['port' => 25, 'ssl' => false, 'type' => 'plain'];
+    }
 
     // Collect all checks to run in parallel
     $checks = [];
@@ -869,6 +903,154 @@ class AutoDetector
   // ============================================================
 
   /**
+   * Splits the caller's input into email address (or null) and domain.
+   * The domain must be a host name with at least one dot; IDN domains are
+   * converted to their ASCII form if ext-intl is available.
+   *
+   * @return array{0: string|null, 1: string}|null null if the input is unusable
+   */
+  private function parse_input(mixed $email_or_domain): ?array
+  {
+    if (!is_string($email_or_domain) || strlen($email_or_domain) > 320) {
+      return null;
+    }
+    $input = trim($email_or_domain);
+    $at = strrpos($input, '@');
+    $local = $at === false ? null : substr($input, 0, $at);
+    $domain = strtolower($at === false ? $input : substr($input, $at + 1));
+
+    if (preg_match('/[^\x21-\x7e]/', $domain) === 1 && function_exists('idn_to_ascii')) {
+      $ascii = @idn_to_ascii($domain);
+      $domain = is_string($ascii) ? strtolower($ascii) : $domain;
+    }
+    if (!$this->is_hostname($domain)) {
+      return null;
+    }
+    if ($local === null) {
+      return [null, $domain];
+    }
+    if ($local === '' || strlen($local) > 64 || preg_match('/[\x00-\x20\x7f]/', $local) === 1) {
+      return null;
+    }
+
+    return [$local . '@' . $domain, $domain];
+  }
+
+  /**
+   * Fully qualified ASCII host name: at least two labels of letters, digits
+   * and hyphens, the last one not numeric. IP addresses are not host names.
+   */
+  private function is_hostname(string $host): bool
+  {
+    return (
+      preg_match(
+        '/^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/D',
+        $host,
+      ) === 1
+    );
+  }
+
+  /**
+   * Parses an XML response. Autoconfig and Autodiscover need no DTD, and a
+   * DTD is what entity expansion attacks are made of, so documents with one
+   * are refused.
+   */
+  private function parse_xml(mixed $xml): ?\SimpleXMLElement
+  {
+    if (!is_string($xml) || $xml === '') {
+      return null;
+    }
+    if (stripos($xml, '<!DOCTYPE') !== false || stripos($xml, '<!ENTITY') !== false) {
+      $this->log('warning', 'XML response with DTD refused');
+      return null;
+    }
+    $config = @simplexml_load_string($xml, \SimpleXMLElement::class, LIBXML_NONET);
+
+    return $config instanceof \SimpleXMLElement ? $config : null;
+  }
+
+  /**
+   * Reads the IMAP and SMTP servers from a Mozilla autoconfig document.
+   *
+   * @return array{imap: list<array<array-key, mixed>>, smtp: list<array<array-key, mixed>>}
+   */
+  private function parse_autoconfig(\SimpleXMLElement $config, string $domain, string $source, int $score): array
+  {
+    $result = ['imap' => [], 'smtp' => []];
+    $sections = [
+      ['imap', 'incomingServer', 'imap'],
+      ['smtp', 'outgoingServer', 'smtp'],
+    ];
+
+    foreach ($sections as [$service, $element, $type]) {
+      $count = 0;
+      foreach ($config->emailProvider->$element ?? [] as $server) {
+        if (++$count > self::MAX_XML_SERVERS) {
+          break;
+        }
+        if ((string) $server['type'] !== $type) {
+          continue;
+        }
+        $result[$service][] = [
+          'host' => str_ireplace('%EMAILDOMAIN%', $domain, (string) $server->hostname),
+          'port' => (int) (string) $server->port,
+          'ssl' => $this->parse_socket_type((string) $server->socketType),
+          'auth' => (string) $server->authentication,
+          'source' => $source,
+          'score' => $score,
+        ];
+      }
+    }
+
+    return $result;
+  }
+
+  /**
+   * Drops candidates that are not usable or not safe to hand to a caller:
+   * the host must be a host name (no IP literal, no special characters),
+   * the port a valid port and the transport security a known value.
+   * Candidates without TLS are dropped unless `allow_plain` is set.
+   *
+   * @param array<array<array-key, mixed>> $candidates
+   * @return list<array<array-key, mixed>>
+   */
+  private function filter_candidates(array $candidates): array
+  {
+    $valid = [];
+    foreach ($candidates as $c) {
+      $host = strtolower(rtrim((string) ($c['host'] ?? ''), '.'));
+      $port = (int) ($c['port'] ?? 0);
+      $ssl = $c['ssl'] ?? null;
+      $problem = match (true) {
+        !$this->is_hostname($host) => 'host is not a host name',
+        $port < 1 || $port > 65_535 => 'port out of range',
+        !in_array($ssl, ['ssl', 'starttls', 'plain'], true) => 'unknown transport security',
+        $ssl === 'plain' && !$this->allow_plain => 'no transport encryption',
+        default => null,
+      };
+      if ($problem !== null) {
+        $this->log('debug', 'Candidate dropped', [
+          'reason' => $problem,
+          'host' => substr($host, 0, 80),
+          'source' => (string) ($c['source'] ?? ''),
+        ]);
+        continue;
+      }
+
+      $auth = $c['auth'] ?? null;
+      $c['host'] = $host;
+      $c['port'] = $port;
+      $c['auth'] = is_string($auth) && preg_match('/^[A-Za-z0-9_-]{1,40}$/D', $auth) === 1 ? $auth : null;
+      if ($ssl === 'plain') {
+        $c['score'] = min((int) $c['score'], self::SCORE_PLAIN);
+      }
+      $valid[] = $c;
+    }
+
+    return $valid;
+  }
+
+  /**
    * Cache access
    */
   private function cache_get(string $key): mixed
@@ -908,7 +1090,7 @@ class AutoDetector
    */
   private function http_post($url, $body, $content_type = 'application/x-www-form-urlencoded')
   {
-    $cache_key = 'http_post:' . md5($url . $body);
+    $cache_key = 'http_post:' . hash('sha256', $url . "\0" . $body);
     $cached = $this->cache_get($cache_key);
     if ($cached !== null) {
       return $cached;
@@ -921,52 +1103,65 @@ class AutoDetector
   }
 
   /**
-   * Deduplicates candidates by host+port, combines scores
-   * Entries found multiple times get a bonus
+   * Deduplicates candidates by host+port+transport security.
+   * A candidate confirmed by several different sources gets a bonus.
+   *
+   * @param list<array<array-key, mixed>> $candidates
+   * @return list<array<array-key, mixed>>
    */
   private function deduplicate(array $candidates): array
   {
     $unique = [];
 
     foreach ($candidates as $c) {
-      $key = strtolower($c['host']) . ':' . $c['port'];
+      $key = strtolower($c['host']) . ':' . $c['port'] . ':' . $c['ssl'];
 
       if (!isset($unique[$key])) {
         $c['sources'] = [$c['source']];
         $c['match_count'] = 1;
+        $c['base_score'] = $c['score'];
         $unique[$key] = $c;
         continue;
       }
 
-      // Found multiple times - combine scores
       $existing = $unique[$key];
-      $existing['sources'][] = $c['source'];
-      $existing['match_count'] = (int) $existing['match_count'] + 1;
-
-      // Take highest base score + bonus for multiple matches
-      $base_score = max($existing['score'], $c['score']);
+      $existing['base_score'] = max($existing['base_score'], $c['score']);
+      if ($existing['auth'] === null) {
+        $existing['auth'] = $c['auth'];
+      }
+      // Only another source counts as confirmation, not the same one twice
+      if (!in_array($c['source'], $existing['sources'], true)) {
+        $existing['sources'][] = $c['source'];
+        $existing['match_count'] = count($existing['sources']);
+      }
       $bonus = ($existing['match_count'] - 1) * 5; // +5 per additional source
-      $existing['score'] = min(100, $base_score + $bonus); // Max 100
+      $existing['score'] = min(100, $existing['base_score'] + $bonus); // Max 100
 
       $unique[$key] = $existing;
     }
 
-    return array_values($unique);
+    /** @var list<array<array-key, mixed>> $result */
+    $result = [];
+    foreach ($unique as $c) {
+      unset($c['base_score']);
+      $result[] = $c;
+    }
+
+    return $result;
   }
 
   /**
-   * Parses socketType from autoconfig XML
+   * Parses socketType from autoconfig XML. Unknown values yield null (the
+   * candidate is dropped) instead of silently meaning "no encryption".
    */
-  private function parse_socket_type($type)
+  private function parse_socket_type($type): ?string
   {
-    $type = strtoupper($type);
-    if ($type === 'SSL') {
-      return 'ssl';
-    }
-    if ($type === 'STARTTLS') {
-      return 'starttls';
-    }
-    return 'plain';
+    return match (strtoupper(trim((string) $type))) {
+      'SSL' => 'ssl',
+      'STARTTLS' => 'starttls',
+      'PLAIN' => 'plain',
+      default => null,
+    };
   }
 
   /**
@@ -1003,6 +1198,11 @@ class AutoDetector
       return false;
     }
 
+    // No new lookups once the time budget is used up (not cached)
+    if (microtime(true) >= $this->deadline || str_contains($domain, "\0")) {
+      return false;
+    }
+
     $this->log('debug', 'DNS lookup', ['domain' => $domain, 'type' => $type]);
 
     $records = @dns_get_record($domain, $type_map[$type]);
@@ -1023,6 +1223,10 @@ class AutoDetector
    */
   private function get_reverse_dns($domain_or_ip)
   {
+    if (microtime(true) >= $this->deadline) {
+      return false;
+    }
+
     // Check if it's an IP
     $ip = $domain_or_ip;
     if (!filter_var($domain_or_ip, FILTER_VALIDATE_IP)) {
@@ -1090,18 +1294,63 @@ class AutoDetector
     $sockets = [];
     $socket_meta = [];
 
+    if (count($checks) > self::MAX_TCP_CHECKS) {
+      $this->log('warning', 'Too many TCP checks, list truncated', [
+        'requested' => count($checks),
+        'max' => self::MAX_TCP_CHECKS,
+      ]);
+      $checks = array_slice($checks, 0, self::MAX_TCP_CHECKS);
+    }
+
+    // Resolve every host once, before the deadlines start: gethostbyname()
+    // blocks and must not eat the connect window of the other checks.
+    /** @var array<string, string|null> $resolved host => checked IPv4 address, null if unusable */
+    $resolved = [];
+    /** @var array<string, string> $resolve_errors */
+    $resolve_errors = [];
+    foreach ($checks as $check) {
+      $host = (string) $check['host'];
+      if (array_key_exists($host, $resolved)) {
+        continue;
+      }
+      $resolved[$host] = null;
+
+      // Host names only. An IP literal would be parsed by the tcp:// URL in
+      // unexpected ways ("0:25::1" becomes host 0, port 25).
+      if (!$this->is_hostname(strtolower($host))) {
+        $resolve_errors[$host] = 'Not a host name';
+        continue;
+      }
+      if (microtime(true) >= $this->deadline) {
+        $resolve_errors[$host] = 'Time budget used up';
+        continue;
+      }
+      $ip = @gethostbyname($host);
+      if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+        $resolve_errors[$host] = 'DNS resolution failed';
+        continue;
+      }
+
+      // SSRF protection: block private IPs
+      if (!$this->allow_private_ips && $this->is_private_ip($ip)) {
+        $resolve_errors[$host] = 'Private IP blocked';
+        $this->log('warning', 'Blocked TCP connection to private IP', ['host' => $host, 'ip' => $ip]);
+        continue;
+      }
+      $resolved[$host] = $ip;
+    }
+
     $now = microtime(true);
-    $connect_deadline = $now + $this->timeout_tcp;
-    // Extra window after connect for TLS handshake + banner (was previously
-    // the 1s blocking banner read timeout).
+    $connect_deadline = min($now + $this->timeout_tcp, $this->deadline);
+    // Extra window after connect for TLS handshake + banner
     $banner_window = 1.0;
     $hard_deadline = $connect_deadline + $banner_window;
 
     // Initialize results and prepare connections
     foreach ($checks as $check) {
-      $host = $check['host'];
-      $port = $check['port'];
-      $use_ssl = $check['ssl'] ?? false;
+      $host = (string) $check['host'];
+      $port = (int) $check['port'];
+      $use_ssl = (bool) ($check['ssl'] ?? false);
       $key = "{$host}:{$port}";
 
       $results[$key] = [
@@ -1114,17 +1363,13 @@ class AutoDetector
         'error' => null,
       ];
 
-      // Resolve hostname first to avoid DNS blocking
-      $ip = @gethostbyname($host);
-      if ($ip === $host && !filter_var($host, FILTER_VALIDATE_IP)) {
-        $results[$key]['error'] = 'DNS resolution failed';
+      $ip = $resolved[$host] ?? null;
+      if ($ip === null) {
+        $results[$key]['error'] = $resolve_errors[$host] ?? 'DNS resolution failed';
         continue;
       }
-
-      // SSRF protection: block private IPs
-      if (!$this->allow_private_ips && $this->is_private_ip($ip)) {
-        $results[$key]['error'] = 'Private IP blocked';
-        $this->log('warning', 'Blocked TCP connection to private IP', ['host' => $host, 'ip' => $ip]);
+      if ($port < 1 || $port > 65_535 || $now >= $connect_deadline) {
+        $results[$key]['error'] = 'Skipped';
         continue;
       }
 
@@ -1142,7 +1387,8 @@ class AutoDetector
       $errno = null;
       $errstr = null;
 
-      // Non-blocking connect (always tcp://, see docblock)
+      // Non-blocking connect (always tcp://, see docblock). $ip is a checked
+      // IPv4 address, so the URL cannot be read as anything else.
       $socket = @stream_socket_client(
         "tcp://{$ip}:{$port}",
         $errno,
@@ -1176,9 +1422,11 @@ class AutoDetector
         if ($state === 'connecting') {
           $write[$key] = $socket;
         } elseif ($state === 'tls') {
-          // Handshake progresses on both readable and writable events
+          // Waiting for the server's handshake messages. Not in the write
+          // set: the socket is nearly always writable, which would turn
+          // this loop into a busy loop. The handshake is retried on every
+          // pass (at the latest after one select slice).
           $read[$key] = $socket;
-          $write[$key] = $socket;
         } else { // banner
           $read[$key] = $socket;
         }
@@ -1189,6 +1437,7 @@ class AutoDetector
       $select_result = @stream_select($read, $write, $except, 0, 200_000);
 
       if ($select_result === false) {
+        $this->log('warning', 'stream_select failed, TCP checks aborted', ['open' => count($sockets)]);
         break;
       }
 
@@ -1196,7 +1445,7 @@ class AutoDetector
       $ready = $read + $write; // stream_select preserves keys
 
       foreach ($sockets as $key => $socket) {
-        if (array_key_exists($key, $ready)) {
+        if (array_key_exists($key, $ready) || $socket_meta[$key]['state'] === 'tls') {
           if ($socket_meta[$key]['state'] === 'connecting') {
             // Async connect finished - distinguish success from refusal
             if (@stream_socket_get_name($socket, true) === false) {
@@ -1277,7 +1526,7 @@ class AutoDetector
    */
   private function is_private_ip(string $ip): bool
   {
-    return SafeHttp::isBlockedIp($ip) && !in_array($ip, $this->trusted_ips, true);
+    return SafeHttp::isBlockedIp($ip) && !SafeHttp::ipInList($ip, $this->trusted_ips);
   }
 
   /**

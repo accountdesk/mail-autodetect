@@ -6,31 +6,73 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.1', '8.2', '8.3', '8.4', '8.5']
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.1'
-          extensions: curl, simplexml
+          php-version: ${{ matrix.php }}
+          extensions: curl, simplexml, openssl
+          coverage: none
 
-      - name: Install Composer dependencies
-        run: composer install --no-interaction --prefer-dist
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Syntax check
+        run: |
+          for file in src/*.php tests/*.php demo.php; do
+            php -l "$file"
+          done
+
+      - name: SSRF guard checks
+        run: php tests/safe_http_test.php
+
+      - name: Detector checks
+        run: php tests/auto_detector_test.php
+
+  static-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Mago
-        # Version gepinnt: der Installer holt "latest" sonst über die anonyme
-        # GitHub-API (Rate-Limit auf Runner-IPs) und neue Mago-Releases können
-        # neue Regeln einführen. GH_TOKEN: der Installer verifiziert die Build-
-        # Attestation via vorinstalliertem `gh`, das auf Runnern ein Token braucht.
-        run: curl --proto '=https' --tlsv1.2 -sSf https://carthage.software/mago.sh | bash -s -- --version=1.42.0
+        # Release-Archiv direkt von GitHub statt Installer-Skript per curl | bash:
+        # Version und SHA-256 sind gepinnt, es läuft kein fremdes Skript und der
+        # Schritt braucht kein Token. Beim Anheben der Version beide Werte ändern.
         env:
-          GH_TOKEN: ${{ github.token }}
+          MAGO_VERSION: 1.42.0
+          MAGO_SHA256: cfd75ecc26f4371e3acbd45a73deb4818b80132ac218b91ecc6326a0a247c981
+        run: |
+          archive="mago-${MAGO_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl --proto '=https' --tlsv1.2 -sSfLO "https://github.com/carthage-software/mago/releases/download/${MAGO_VERSION}/${archive}"
+          echo "${MAGO_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/mago-${MAGO_VERSION}-x86_64-unknown-linux-gnu" >> "${GITHUB_PATH}"
 
       - name: Check formatting
         run: mago fmt --check
@@ -40,6 +82,3 @@ jobs:
 
       - name: Run static analysis
         run: mago analyze
-
-      - name: SSRF guard checks
-        run: php tests/safe_http_test.php

@@ -1,6 +1,6 @@
 # Welcome to Mago!
 # For full documentation, see https://mago.carthage.software/tools/overview
-php-version = "8.5.0"
+php-version = "8.1.0"
 
 [source]
 workspace = "."
@@ -27,6 +27,7 @@ prefer-early-continue = { enabled = false }
 cyclomatic-complexity = { enabled = false }
 kan-defect = { enabled = false }
 too-many-methods = { enabled = false }
+too-many-properties = { enabled = false }
 
 
 [analyzer]
